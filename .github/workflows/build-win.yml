@@ -204,11 +204,10 @@ jobs:
       - name: 生成 Setup.exe（用户态 Inno Setup 安装包）
         shell: pwsh
         run: |
-          $version = '${{ steps.ver.outputs.version }}'
           $iscc = '${{ steps.iscc.outputs.iscc }}'
           foreach ($profile in @('workbuddy-cn', 'workbuddy-ai')) {
             powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned `
-              -File .\scripts\build-win-installer.ps1 -IsccPath $iscc -Profile $profile -Version $version
+              -File .\scripts\build-win-installer.ps1 -IsccPath $iscc -Profile $profile -Version ${{ steps.ver.outputs.version }}
             if ($LASTEXITCODE -ne 0) { throw "$profile Setup.exe 构建失败（退出码 $LASTEXITCODE）" }
           }
 
