@@ -137,24 +137,59 @@ function wdCompatWindowsExeCandidates(options = {}) {
   const configured = String(options.configured || '').trim();
   const programFiles = options.programFiles || process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
   const installRoot = pathApi.join(programFiles, 'WorkBuddy');
-  const versioned = pathApi.join(installRoot, 'versions');
   // CodeBuddy cannot expose WorkBuddy's storage binding. Keep both official
   // WorkBuddy binaries available as key providers when importing their
   // encrypted account backups into a CodeBuddy profile.
-  const candidates = [];
   const fileSystem = options.fs || fs;
-  let versions = [];
-  try { versions = fileSystem.readdirSync(versioned, { withFileTypes: true }); } catch (_) {}
-  versions = versions.filter(entry => entry.isDirectory() && /^\d+(?:\.\d+)+$/.test(entry.name));
-  versions.sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }));
-  for (const version of versions) {
-    const exe = pathApi.join(versioned, version.name, 'WorkBuddy-app.exe');
-    try { if (fileSystem.lstatSync(exe).isFile()) candidates.push(exe); } catch (_) {}
+  const versionDirPattern = /^\d+(?:\.\d+)+$/;
+  const isFile = (candidate) => {
+    try { return fileSystem.lstatSync(candidate).isFile(); } catch (_) { return false; }
+  };
+  const readVersionDirs = (root) => {
+    let entries = [];
+    try { entries = fileSystem.readdirSync(pathApi.join(root, 'versions'), { withFileTypes: true }); } catch (_) {}
+    return entries
+      .filter(entry => entry.isDirectory() && versionDirPattern.test(entry.name))
+      .map(entry => entry.name)
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  };
+  // 安装根目录可由用户自选，不能只认 Program Files 默认位置：先从 profile 记录的
+  // binary 反推根目录（顶层启动器或 versions\<版本>\WorkBuddy-app.exe 两种形态都支持），
+  // 再补默认位置，最后补老版本 LocalAppData 布局。
+  const roots = [];
+  const addRoot = (value) => {
+    const normalized = pathApi.normalize(String(value || '').trim());
+    if (!normalized || normalized === '.' || normalized === pathApi.sep) return;
+    if (roots.some(root => root.toLowerCase() === normalized.toLowerCase())) return;
+    roots.push(normalized);
+  };
+  if (options.installRoot) addRoot(options.installRoot);
+  if (configured) {
+    const configuredDir = pathApi.dirname(configured);
+    const isVersionedExe = pathApi.basename(pathApi.dirname(configuredDir)).toLowerCase() === 'versions';
+    addRoot(isVersionedExe ? pathApi.dirname(configuredDir) : configuredDir);
   }
-  if (configured && (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai')) {
-    const topLevelLauncher = pathApi.join(installRoot, 'WorkBuddy.exe').toLowerCase();
-    // Versioned installs use a launcher that does not forward Node arguments.
-    if (!candidates.length || pathApi.normalize(configured).toLowerCase() !== topLevelLauncher) candidates.unshift(configured);
+  addRoot(installRoot);
+
+  // 版本化安装的顶层 WorkBuddy.exe 只是启动器，不转发 Node 参数：spawn 会 exit=0 但拿不到
+  // key。判定依据是它旁边存在带版本号且含有 WorkBuddy-app.exe 的 versions 子目录，而不是
+  // 它恰好位于某个默认安装路径下。
+  const isVersionedLauncher = (candidate) => {
+    if (pathApi.basename(candidate).toLowerCase() !== 'workbuddy.exe') return false;
+    const launcherDir = pathApi.dirname(candidate);
+    return readVersionDirs(launcherDir).some(version =>
+      isFile(pathApi.join(launcherDir, 'versions', version, 'WorkBuddy-app.exe')));
+  };
+
+  const candidates = [];
+  for (const root of roots) {
+    for (const version of readVersionDirs(root)) {
+      const exe = pathApi.join(root, 'versions', version, 'WorkBuddy-app.exe');
+      if (isFile(exe)) candidates.push(exe);
+    }
+  }
+  if (configured && (profileId === 'workbuddy-cn' || profileId === 'workbuddy-ai') && !isVersionedLauncher(configured)) {
+    candidates.unshift(configured);
   }
   candidates.push(
     pathApi.join(localAppData, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),

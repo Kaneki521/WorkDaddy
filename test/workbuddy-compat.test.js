@@ -282,12 +282,15 @@ test('Windows key providers try installed numeric versions in order and keep the
   const root = 'C:\\Program Files\\WorkBuddy';
   const versions = ['5.9.0', '5.12.1', '5.13.0', '5.12.10', 'unrelated', '5.15.0'];
   const configured = 'D:\\Custom\\WorkBuddy.exe';
+  const dirs = {
+    [root + '\\versions']: versions,
+    'D:\\Custom\\versions': [],
+  };
   const options = {
     localAppData: 'C:\\Local', programFiles: 'C:\\Program Files', profileId: 'workbuddy-cn',
     fs: {
       readdirSync(dir) {
-        assert.equal(dir, root + '\\versions');
-        return versions.map(name => ({ name, isDirectory: () => name !== '5.15.0' }));
+        return (dirs[dir] || []).map(name => ({ name, isDirectory: () => name !== '5.15.0' }));
       },
       lstatSync(file) {
         return { isFile: () => !file.includes('5.13.0') };
@@ -300,6 +303,30 @@ test('Windows key providers try installed numeric versions in order and keep the
   ];
   assert.deepEqual(lib.wdCompatWindowsExeCandidates({ ...options, configured }), [configured, ...installed]);
   assert.deepEqual(lib.wdCompatWindowsExeCandidates({ ...options, configured: root + '\\WorkBuddy.exe' }), installed);
+});
+
+test('Windows key providers follow a custom install root recorded by the profile', () => {
+  // 5.12.x 允许把 WorkBuddy 装到自选目录（例如 C:\01.softwares\WorkBuddy），
+  // 此时 Program Files 下什么都没有，只能从 workbuddy-target.json 的 binary 反推根目录，
+  // 否则候选会落到顶层启动器上：spawn 成功但 exit=0，取不到 key。
+  const root = 'C:\\01.softwares\\WorkBuddy';
+  const dirs = {
+    [root + '\\versions']: ['.5.12.2.stub', '5.12.2'],
+    'C:\\Program Files\\WorkBuddy\\versions': [],
+  };
+  const options = {
+    localAppData: 'C:\\Local', programFiles: 'C:\\Program Files', profileId: 'workbuddy-cn',
+    fs: {
+      readdirSync(dir) { return (dirs[dir] || []).map(name => ({ name, isDirectory: () => true })); },
+      lstatSync(file) { return { isFile: () => file.endsWith('WorkBuddy-app.exe') }; },
+    },
+  };
+  const versionedExe = root + '\\versions\\5.12.2\\WorkBuddy-app.exe';
+  const legacy = [
+    'C:\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe', 'C:\\Local\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe',
+  ];
+  assert.deepEqual(lib.wdCompatWindowsExeCandidates({ ...options, configured: root + '\\WorkBuddy.exe' }), [versionedExe, ...legacy]);
+  assert.deepEqual(lib.wdCompatWindowsExeCandidates({ ...options, configured: versionedExe }), [versionedExe, ...legacy]);
 });
 
 test('account backup keeps both legacy plaintext and encrypted source bytes unchanged', () => {
