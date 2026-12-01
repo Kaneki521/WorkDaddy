@@ -43,7 +43,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: false
 
       - name: 校验 CRLF（cmd 必须 CRLF，否则 cmd.exe 解析括号块会失败）
         shell: bash
@@ -88,7 +87,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: false
 
       - name: 安装 Python（build-win-zip.sh 的 zip/CRLF/占位替换依赖）
         uses: actions/setup-python@v5
