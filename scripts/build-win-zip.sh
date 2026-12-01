@@ -4,6 +4,11 @@
 # 可选：内置 node_modules/ws（面板 DevTools 代理依赖；无则代理功能降级，其余功能不受影响）
 set -euo pipefail
 
+# Windows 上的 Python 默认按本地代码页写 stdout（en-US/CI 机器上是 cp1252），
+# 打包脚本里的中文进度输出会直接抛 UnicodeEncodeError（品牌化替换块首当其冲）。
+# 固定 UTF-8，避免同一脚本在中文 Windows 与 CI 上表现不一致。
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8}"
+
 # Git Bash on a clean Windows machine may expose a Microsoft Store python3
 # stub that exits without running Python.  Accept an explicit interpreter and
 # otherwise select the first candidate that can execute a tiny import check.
