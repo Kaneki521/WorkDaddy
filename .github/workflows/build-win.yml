@@ -45,16 +45,19 @@ jobs:
           node-version: '22'
 
       - name: 校验 CRLF（cmd 必须 CRLF，否则 cmd.exe 解析括号块会失败）
-        shell: bash
+        shell: pwsh
         run: |
-          failed=0
-          for file in scripts/*.cmd; do
-            if ! grep -q $'\r' "$file"; then
-              echo "::error::$file 不是 CRLF，无法在 Windows 使用，请转换"
-              failed=1
-            fi
-          done
-          exit $failed
+          $failed = 0
+          foreach ($file in Get-ChildItem -LiteralPath scripts -Filter '*.cmd' -File) {
+            $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName))
+            # 去掉 CRLF 后仍残留 LF，说明存在裸 LF 行尾。
+            if (($text -replace "`r`n", '').Contains("`n")) {
+              Write-Host "::error file=scripts/$($file.Name)::$($file.Name) 存在裸 LF 行尾，必须全部为 CRLF"
+              $failed = 1
+            }
+          }
+          if ($failed -ne 0) { exit 1 }
+          Write-Host "所有 .cmd 均为 CRLF ✓"
 
       - name: node --check 关键脚本
         shell: bash
