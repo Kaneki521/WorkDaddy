@@ -61,6 +61,7 @@ const PROFILES = {
   'workbuddy-cn': {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', packageName: 'WorkDaddy', region: 'cn', kind: 'workbuddy', mode: 'agents',
     appPath: appPath('WorkBuddy'),
+    binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     dataRoot: path.join(home, '.workbuddy'),
     authFile: path.join(extensionAuth, 'workbuddy-desktop.info'),
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
@@ -74,6 +75,7 @@ const PROFILES = {
     id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', packageName: 'WorkDaddy-AI', region: 'intl', kind: 'workbuddy', mode: 'agents',
     // Windows 安装目录无空格：%LOCALAPPDATA%\Programs\WorkBuddyAI\WorkBuddyAI.exe（PR#8 实机确认）
     appPath: appPath('WorkBuddy AI', 'WorkBuddyAI.exe', 'WorkBuddyAI'),
+    binaryNames: ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe'],
     dataRoot: path.join(home, '.workbuddy-ai'),
     authFile: path.join(extensionAuth, 'workbuddy-desktop-ai.info'),
     sessionDb: path.join(home, '.workbuddy-ai', 'workbuddy.db'),

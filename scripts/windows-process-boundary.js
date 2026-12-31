@@ -177,6 +177,37 @@ function assertSameProcessIdentity(original, current) {
   return after;
 }
 
+function versionedWorkBuddyAppName(name) {
+  const value = String(name || '').trim().toLowerCase();
+  if (!/^[^\\/:*?"<>|\0]+\.exe$/.test(value)) return '';
+  return value.replace(/\.exe$/, '') + '-app.exe';
+}
+
+function resolveWorkBuddyLauncherExecutable(value) {
+  const raw = String(value || '').trim();
+  if (!raw || !path.win32.isAbsolute(raw)) return value;
+  const normalized = path.win32.normalize(raw);
+  const base = path.win32.basename(normalized);
+  if (!/-app\.exe$/i.test(base)) return normalized;
+  const versionDir = path.win32.dirname(normalized);
+  const versionsDir = path.win32.dirname(versionDir);
+  if (path.win32.basename(versionsDir).toLowerCase() !== 'versions') return normalized;
+  const segment = path.win32.basename(versionDir);
+  if (!segment || segment === '.' || segment === '..') return normalized;
+  const rootDir = path.win32.dirname(versionsDir);
+  return path.win32.join(rootDir, base.replace(/-app\.exe$/i, '.exe'));
+}
+
+function isVersionedWorkBuddyAppExecutable(executable, expectedDir, versionedName) {
+  if (!versionedName || path.win32.basename(executable).toLowerCase() !== versionedName) return false;
+  const versionDir = path.win32.dirname(executable);
+  const versionsDir = path.win32.dirname(versionDir);
+  if (!sameWindowsPath(versionsDir, path.win32.join(expectedDir, 'versions'))) return false;
+  const segment = path.win32.basename(versionDir);
+  return Boolean(segment) && segment !== '.' && segment !== '..' && !/[\\/]/.test(segment) &&
+    sameWindowsPath(versionDir, path.win32.join(expectedDir, 'versions', segment));
+}
+
 function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs.realpathSync.native, allowedProcessNames = null) {
   const expected = resolveWindowsExecutable(expectedBinary, realpath);
   const expectedDir = path.win32.dirname(expected);
@@ -188,11 +219,15 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
       (!allowedProcessNames && !ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName))) {
     throw new Error('Expected executable is not a WorkBuddy-family binary');
   }
+  const versionedName = versionedWorkBuddyAppName(expectedName);
+  const allowVersioned = Boolean(versionedName) &&
+    (allowedNames.has(versionedName) || (!allowedProcessNames && ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName)));
   const verified = [];
   for (const item of Array.isArray(processes) ? processes : []) {
     const process = validateProcessRecord(item);
     const name = process.Name.toLowerCase();
-    if (!allowedNames.has(name)) continue;
+    const isVersionedName = Boolean(allowVersioned && name === versionedName);
+    if (!allowedNames.has(name) && !isVersionedName) continue;
     let executable;
     try {
       executable = resolveWindowsExecutable(process.ExecutablePath, realpath);
@@ -203,6 +238,12 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     }
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
+    }
+    if (isVersionedName) {
+      if (isVersionedWorkBuddyAppExecutable(executable, expectedDir, versionedName)) {
+        verified.push({ ...process, ExecutablePath: executable });
+      }
+      continue;
     }
     if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
     verified.push({ ...process, ExecutablePath: executable });
@@ -230,7 +271,10 @@ function selectRunningProfileBinary(profileNames, processes, realpath = fs.realp
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    binaries.set(executable.toLowerCase(), executable);
+    const launcher = resolveWorkBuddyLauncherExecutable(executable);
+    const selected = launcher !== executable && names.has(path.win32.basename(launcher).toLowerCase())
+      ? launcher : executable;
+    binaries.set(selected.toLowerCase(), selected);
   }
   if (binaries.size > 1) throw new Error('检测到当前 profile 在多个安装目录运行，无法安全选择目标');
   return binaries.size ? Array.from(binaries.values())[0] : null;
@@ -241,7 +285,7 @@ function selectUniqueDiscoveredBinary(profileNames, candidates, realpath = fs.re
   const binaries = new Map();
   for (const candidate of Array.isArray(candidates) ? candidates : []) {
     let executable;
-    try { executable = resolveWindowsExecutable(candidate, realpath); } catch (error) {
+    try { executable = resolveWindowsExecutable(resolveWorkBuddyLauncherExecutable(candidate), realpath); } catch (error) {
       if (error && error.code === 'ENOENT') continue;
       throw error;
     }
@@ -262,7 +306,7 @@ function selectPreferredDiscoveredBinary(profileNames, candidates, realpath = fs
   const seen = new Map();
   for (const candidate of Array.isArray(candidates) ? candidates : []) {
     let executable;
-    try { executable = resolveWindowsExecutable(candidate, realpath); } catch (error) {
+    try { executable = resolveWindowsExecutable(resolveWorkBuddyLauncherExecutable(candidate), realpath); } catch (error) {
       if (error && error.code === 'ENOENT') continue;
       throw error;
     }
@@ -403,9 +447,11 @@ module.exports = {
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  resolveWorkBuddyLauncherExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,
+  versionedWorkBuddyAppName,
   selectVerifiedProcessPids,
 };

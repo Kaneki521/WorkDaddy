@@ -640,6 +640,38 @@ func workBuddyImage(profile string) string {
 	return "WorkBuddy.exe"
 }
 
+func versionedWorkBuddyAppName(binary string) string {
+	base := strings.TrimSpace(filepath.Base(binary))
+	if base == "" || base == "." || !strings.EqualFold(filepath.Ext(base), ".exe") {
+		return ""
+	}
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		return ""
+	}
+	return stem + "-app.exe"
+}
+
+func versionedWorkBuddyAppPathMatches(binary, processPath string) bool {
+	if binary == "" || processPath == "" {
+		return false
+	}
+	appName := versionedWorkBuddyAppName(binary)
+	if appName == "" || !strings.EqualFold(filepath.Base(processPath), appName) {
+		return false
+	}
+	versionsDir := filepath.Join(filepath.Dir(binary), "versions")
+	versionDir := filepath.Dir(processPath)
+	if !samePath(filepath.Dir(versionDir), versionsDir) {
+		return false
+	}
+	segment := filepath.Base(versionDir)
+	if segment == "" || segment == "." || segment == ".." || strings.ContainsAny(segment, `\/`) {
+		return false
+	}
+	return samePath(versionDir, filepath.Join(versionsDir, segment))
+}
+
 func processNamesForBinary(binary string) []string {
 	selected := filepath.Base(binary)
 	names := []string{selected}
@@ -741,7 +773,21 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 	}
 	expectedNames := []string{workBuddyImage(profile)}
 	if len(target.ProcessNames) > 0 {
-		expectedNames = target.ProcessNames
+		expectedNames = append([]string(nil), target.ProcessNames...)
+	}
+	if target.Binary != "" {
+		if appName := versionedWorkBuddyAppName(target.Binary); appName != "" {
+			present := false
+			for _, expected := range expectedNames {
+				if strings.EqualFold(expected, appName) {
+					present = true
+					break
+				}
+			}
+			if !present {
+				expectedNames = append(expectedNames, appName)
+			}
+		}
 	}
 	matched := make([]processRecord, 0)
 	for _, record := range records {
@@ -752,9 +798,13 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 				break
 			}
 		}
-		pathMatches := target.Binary == "" || (record.Path != "" &&
-			samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) &&
-			strings.EqualFold(filepath.Base(record.Path), record.Name))
+		pathMatches := false
+		if target.Binary == "" {
+			pathMatches = true
+		} else if record.Path != "" && strings.EqualFold(filepath.Base(record.Path), record.Name) {
+			pathMatches = samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) ||
+				versionedWorkBuddyAppPathMatches(target.Binary, record.Path)
+		}
 		identityMatches := target.Binary != "" || codeBuddyBinaryMatches(profile, record.Path)
 		if nameMatches && pathMatches && identityMatches {
 			matched = append(matched, record)
@@ -799,6 +849,30 @@ func processNameDiffers(actualName, expectedPath string) bool {
 		!strings.EqualFold(actualName, filepath.Base(expectedPath))
 }
 
+func waitForProcessGone(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		records, err := enumerateProcesses()
+		if err != nil {
+			return false
+		}
+		present := false
+		for _, record := range records {
+			if record.PID == uint32(pid) {
+				present = true
+				break
+			}
+		}
+		if !present {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func inspectExactProcess(pid int, expectedPath string, label string) (bool, int, error) {
 	if pid <= 0 {
 		return false, 0, nil
@@ -827,6 +901,12 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 					}
 				}
 				if !present {
+					return false, 0, nil
+				}
+				// Electron child processes can be in teardown right after their
+				// main process was terminated; wait briefly for the PID to leave
+				// the snapshot before treating ACCESS_DENIED as a live process.
+				if waitForProcessGone(pid, 2000*time.Millisecond) {
 					return false, 0, nil
 				}
 				return false, exitAccessDenied, fmt.Errorf("PID %d cannot be inspected with the current launcher permissions: %w", pid, err)
@@ -860,6 +940,9 @@ func terminateExactProcess(pid int, expectedPath string, label string) (bool, in
 	handle, err := openProcess(uint32(pid), processTerminate|synchronize|processQueryLimitedInformation)
 	if err != nil {
 		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+			if waitForProcessGone(pid, 2000*time.Millisecond) {
+				return false, 0, nil
+			}
 			return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be terminated with the current launcher permissions: %w", pid, label, err)
 		}
 		return false, exitFailure, err
@@ -871,6 +954,9 @@ func terminateExactProcess(pid int, expectedPath string, label string) (bool, in
 	result, _, callErr := procTerminateProcess.Call(uintptr(handle), 0)
 	if result == 0 {
 		if errors.Is(callErr, syscall.ERROR_ACCESS_DENIED) {
+			if waitForProcessGone(pid, 2000*time.Millisecond) {
+				return false, 0, nil
+			}
 			return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be terminated with the current launcher permissions: %w", pid, label, callErr)
 		}
 		return false, exitFailure, callErr
@@ -965,14 +1051,39 @@ func terminateWorkBuddyTarget(profile string, target workBuddyTarget) int {
 	if len(matches) == 0 {
 		return 0
 	}
-	expectedPath, err := uniqueRunningWorkBuddyPath(profile, matches)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitIdentityMismatch
+	if target.Binary == "" {
+		expectedPath, err := uniqueRunningWorkBuddyPath(profile, matches)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitIdentityMismatch
+		}
+		for _, match := range matches {
+			if !samePath(match.Path, expectedPath) {
+				continue
+			}
+			if _, code, stopErr := terminateExactProcess(int(match.PID), expectedPath, "WorkBuddy"); stopErr != nil {
+				fmt.Fprintln(os.Stderr, stopErr)
+				return code
+			}
+		}
+		return 0
 	}
-	for _, match := range matches {
-		if !samePath(match.Path, expectedPath) {
-			continue
+	ordered := make([]processRecord, 0, len(matches))
+	for pass := 0; pass < 2; pass++ {
+		for _, match := range matches {
+			versionedPath := match.Path != "" &&
+				strings.EqualFold(filepath.Base(match.Path), versionedWorkBuddyAppName(target.Binary))
+			if (pass == 0) == versionedPath {
+				ordered = append(ordered, match)
+			}
+		}
+	}
+	for _, match := range ordered {
+		expectedPath := match.Path
+		if expectedPath == "" || !strings.EqualFold(filepath.Base(expectedPath), match.Name) ||
+			(!samePath(filepath.Dir(expectedPath), filepath.Dir(target.Binary)) && !versionedWorkBuddyAppPathMatches(target.Binary, expectedPath)) {
+			fmt.Fprintln(os.Stderr, "发现的 WorkBuddy 进程不在目标安装目录内，已拒绝结束")
+			return exitIdentityMismatch
 		}
 		if _, code, stopErr := terminateExactProcess(int(match.PID), expectedPath, "WorkBuddy"); stopErr != nil {
 			fmt.Fprintln(os.Stderr, stopErr)

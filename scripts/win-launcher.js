@@ -33,6 +33,7 @@ const {
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  resolveWorkBuddyLauncherExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -1393,7 +1394,8 @@ function findWorkBuddyNative() {
   };
   nativeDiscoveryState = summary;
   const add = (value, source) => {
-    const candidate = String(value || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
+    let candidate = String(value || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
+    if (candidate) candidate = resolveWorkBuddyLauncherExecutable(candidate);
     if (!candidate || candidates.some((item) => sameWindowsPath(item.path, candidate))) return;
     candidates.push({ path: candidate, source });
     const key = source + 'CandidateCount';

@@ -33,6 +33,10 @@ function getWorkBuddyLaunchEnv(profile, dataDir, platform = process.platform, en
     WORKBUDDY_DATA_FOLDER_NAME: path.basename(profile.dataRoot),
     TEMP: tempDir,
     TMP: tempDir,
+    // WorkBuddy 5.14+ 的 applyCliCommandLineSwitches() 会在打包版启动时剥离
+    // --remote-debugging-port；其 DevTools 开关只认 NODE_ENV=development。
+    // 子进程级设置，不改官方安装、app.asar 或父进程环境。
+    NODE_ENV: 'development',
   };
   // Windows keys are case-insensitive. Remove aliases before adding canonical
   // names; Node otherwise passes only the first case variant to the child.

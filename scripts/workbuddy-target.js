@@ -52,6 +52,13 @@ function validateProcessName(value, pathApi) {
   return name;
 }
 
+function versionedWorkBuddyAppName(name, platform = 'win32') {
+  if (platform !== 'win32') return '';
+  const cleanName = clean(name);
+  if (!/^[^\\/:*?"<>|\0]+\.exe$/i.test(cleanName)) return '';
+  return cleanName.replace(/\.exe$/i, '') + '-app.exe';
+}
+
 function inferredProcessNames(binary, platform) {
   const pathApi = platformPath(platform);
   const selectedName = pathApi.basename(binary);
@@ -85,7 +92,16 @@ function validateTarget(target, options = {}) {
   }
   const uniqueProcessNames = Array.from(new Set(processNames.map((name) => name.toLowerCase())))
     .map((lower) => processNames.find((name) => name.toLowerCase() === lower));
+  // WorkBuddy 5.14+ 把官方包改为 versions\<版本>\<stem>-app.exe 布局，
+  // 根目录 .exe 只是 stub/托盘宿主；官方目标自动派生版本目录进程名，
+  // 使旧 workbuddy-target.json 也能覆盖真正承载 CDP 的主进程。
   if (uniqueProcessNames.length > 4) throw new Error('WorkBuddy 进程名候选不能超过 4 个');
+  if (clientType === 'official' && platform === 'win32' && uniqueProcessNames.length < 4) {
+    const versionedAppName = versionedWorkBuddyAppName(selectedName, platform);
+    if (versionedAppName && !uniqueProcessNames.some((name) => name.toLowerCase() === versionedAppName.toLowerCase())) {
+      uniqueProcessNames.push(versionedAppName);
+    }
+  }
   for (const field of ['dataRoot', 'authFile', 'sessionDb', 'modelsFile']) {
     if (target[field] && !isAbsolute(target[field], platform)) throw new Error(`${field} 路径必须是 absolute path`);
   }
@@ -516,5 +532,6 @@ module.exports = {
   targetFile,
   validateProcessName,
   validateTarget,
+  versionedWorkBuddyAppName,
   writeWorkBuddyTarget,
 };

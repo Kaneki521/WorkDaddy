@@ -55,6 +55,7 @@ const {
   filterVerifiedNodeProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  resolveWorkBuddyLauncherExecutable,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -309,8 +310,10 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         取钥候选优先扫描 versions/<ver>/WorkBuddy-app.exe 真实 Electron 二进制，旧布局保留原候选兜底。
 // 1.2.24：USCZJJ 二开公开版。版本号以官方 tag 口径为准（官方最后公开 tag 1.2.23 的下一版），
 //         更新源从自建更新中心切换为 GitHub Releases（USCZJJ/WorkDaddy），Release 正文提供 SHA-256。
-const DAEMON_VERSION = '1.2.24';
-const DAEMON_BUILD_ID = 'release-1.2.24-uscjj';
+// 1.2.25：适配 WorkBuddy 5.14+ 版本目录布局——原生进程边界同时识别安装根 stub 与
+//         versions/<ver>/<stem>-app.exe 主进程，支持精确停止无 CDP 的官方更新残留实例。
+const DAEMON_VERSION = '1.2.25';
+const DAEMON_BUILD_ID = 'release-1.2.25-uscjj';
 const DAEMON_IS_FORK = true;
 const DAEMON_BASE_WORKDADDY_VERSION = '1.2.23';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
@@ -2980,7 +2983,7 @@ function resolveWorkBuddyBinary() {
     try {
       const candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
       if (!candidate || !fs.existsSync(candidate)) return null;
-      const resolved = resolveWindowsExecutable(candidate);
+      const resolved = resolveWindowsExecutable(resolveWorkBuddyLauncherExecutable(candidate));
       const name = path.win32.basename(resolved).toLowerCase();
       return PROFILE_BINARY_NAMES.has(name) ? resolved : null;
     } catch (_) {
