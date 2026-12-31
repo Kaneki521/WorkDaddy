@@ -1,0 +1,429 @@
+name: Build & Publish Release (Manual)
+
+# 仅在 GitHub Actions 页面手动执行（Run workflow）时触发。
+# 不监听 push / tag，避免日常推送自动构建或自动发版。
+#
+# 默认构建并发布 Windows + Linux 产物；
+# macOS 需要 WorkDaddy.app 壳（仓库不入库），可通过输入 mac_app_shell_url
+# 或仓库变量 WORKDADDY_MAC_APP_SHELL_URL 提供，未提供时自动跳过。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（x.y.z），留空则读取 scripts/daemon.js 的 DAEMON_VERSION'
+        required: false
+        type: string
+        default: ''
+      mac_app_shell_url:
+        description: 'macOS WorkDaddy.app 壳 zip 下载地址（可选；留空则使用仓库变量或跳过 macOS）'
+        required: false
+        type: string
+        default: ''
+      skip_macos:
+        description: '跳过 macOS 构建（仅发布 Windows + Linux）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workdaddy-manual-release
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  # ---------------------------------------------------------------- 0. 版本与门禁
+  governance:
+    name: Prepare & Governance gate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      base_version: ${{ steps.ver.outputs.base_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Resolve and verify version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          SOURCE_VERSION="$(sed -n "s/^const DAEMON_VERSION = '\([^']*\)';/\1/p" scripts/daemon.js | head -1)"
+          BASE_VERSION="$(sed -n "s/^const DAEMON_BASE_WORKDADDY_VERSION = '\([^']*\)';/\1/p" scripts/daemon.js | head -1)"
+          VERSION="${INPUT_VERSION:-$SOURCE_VERSION}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版本号必须为 x.y.z，实际为: $VERSION"
+            exit 1
+          fi
+          if [ "$VERSION" != "$SOURCE_VERSION" ]; then
+            echo "::error::输入版本 $VERSION 与 scripts/daemon.js 的 DAEMON_VERSION ($SOURCE_VERSION) 不一致；请先同步版本常量后再发布。"
+            exit 1
+          fi
+          if [ -z "$BASE_VERSION" ]; then
+            echo "::error::无法从 scripts/daemon.js 解析 DAEMON_BASE_WORKDADDY_VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "版本: $VERSION（官方基线 $BASE_VERSION）"
+
+      - name: Governance gate
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          WORKDADDY_GITHUB_REPO: ${{ github.repository }}
+        run: node tools/verify-governance.js --release "$VERSION"
+
+  # ---------------------------------------------------------------- 1. Windows
+  windows:
+    name: Windows (Setup.exe + Portable ZIP)
+    needs: governance
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.0'
+          cache: false
+
+      - name: Build Windows staging ZIPs
+        shell: bash
+        env:
+          WORKDADDY_BUILD_VERSION: ${{ needs.governance.outputs.version }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+        run: |
+          set -euo pipefail
+          # 必须按 profile 分别调用；公开版只需要 WorkDaddy / WorkDaddy AI。
+          for profile in workbuddy-cn workbuddy-ai; do
+            WORKDADDY_BUILD_PROFILE="$profile" bash scripts/build-win-zip.sh
+          done
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = $false
+          try {
+            & choco upgrade innosetup --version=6.7.3 --allow-downgrade --no-progress --yes
+            if ($LASTEXITCODE -eq 0) { $installed = $true }
+          } catch {
+            Write-Host "Pinned Inno Setup 6.7.3 install failed: $($_.Exception.Message)"
+          }
+          if (-not $installed) {
+            & choco upgrade innosetup --no-progress --yes
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed with exit code $LASTEXITCODE" }
+          }
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles} 'Inno Setup 7\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7\ISCC.exe')
+          )
+          $iscc = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) { throw 'Inno Setup ISCC.exe was not found after installation.' }
+          $langDir = Join-Path (Split-Path -Parent $iscc) 'Languages'
+          New-Item -ItemType Directory -Force -Path $langDir | Out-Null
+          Copy-Item -LiteralPath 'scripts\win\ChineseSimplified.isl' -Destination (Join-Path $langDir 'ChineseSimplified.isl') -Force
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "ISCC: $iscc"
+
+      - name: Build Setup.exe installers
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.governance.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($profile in @('workbuddy-cn', 'workbuddy-ai')) {
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
+              -File .\scripts\build-win-installer.ps1 `
+              -IsccPath $env:ISCC_PATH -Profile $profile -Version $env:VERSION
+            if ($LASTEXITCODE -ne 0) { throw "Setup build failed for $profile with exit code $LASTEXITCODE" }
+          }
+
+      - name: Verify Windows artifacts
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.governance.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:VERSION
+          $expected = @(
+            "WorkDaddy-Setup-$v.exe",
+            "WorkDaddy-AI-Setup-$v.exe",
+            "WorkDaddy-Portable-$v.zip",
+            "WorkDaddy-AI-Portable-$v.zip"
+          )
+          $actual = @(Get-ChildItem -LiteralPath release\windows -File | ForEach-Object Name | Sort-Object)
+          if (@(Compare-Object ($expected | Sort-Object) $actual).Count -ne 0) {
+            throw "Windows artifacts mismatch: $($actual -join ', ')"
+          }
+          foreach ($profile in @('workbuddy-cn', 'workbuddy-ai')) {
+            $name = if ($profile -eq 'workbuddy-ai') { 'WorkDaddy-AI' } else { 'WorkDaddy' }
+            $extract = Join-Path $env:RUNNER_TEMP ("portable-$profile")
+            if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+            Expand-Archive -LiteralPath "release\windows\$name-Portable-$v.zip" -DestinationPath $extract -Force
+            foreach ($file in @('WorkDaddy.portable', 'Start-WorkDaddy.cmd', 'Stop-WorkDaddy.cmd', 'WorkDaddyLauncher.exe', 'scripts\runtime\node\node.exe', 'scripts\daemon.js', 'scripts\inject.js')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $extract $file) -PathType Leaf)) { throw "$name ZIP 缺少 $file" }
+            }
+            $stagedProfile = (Get-Content -LiteralPath (Join-Path $extract 'scripts\profile-id.txt') -Raw).Trim()
+            if ($stagedProfile -ne $profile) { throw "$name ZIP profile 错误: $stagedProfile != $profile" }
+            $daemon = Get-Content -LiteralPath (Join-Path $extract 'scripts\daemon.js') -Raw
+            if ($daemon -notmatch "const DAEMON_VERSION = '$([regex]::Escape($v))'") { throw "$name ZIP daemon 版本错误" }
+            if ($daemon -notmatch "const DAEMON_BUILD_ID = 'release-$([regex]::Escape($v))") { throw "$name ZIP daemon BUILD_ID 错误" }
+            if (Test-Path -LiteralPath (Join-Path $extract 'Install-WorkDaddy.cmd')) { throw "$name ZIP 包含安装入口" }
+            if (Test-Path -LiteralPath (Join-Path $extract 'Uninstall-WorkDaddy.cmd')) { throw "$name ZIP 包含卸载入口" }
+            if (@(Get-ChildItem -LiteralPath $extract -Recurse -File | Where-Object Name -eq '安装失败自主解决提示词.txt').Count) { throw "$name ZIP 包含修复提示词" }
+          }
+          Write-Host "Windows artifacts verified: $($expected -join ', ')"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: workdaddy-windows
+          path: |
+            release/windows/WorkDaddy-Setup-*.exe
+            release/windows/WorkDaddy-AI-Setup-*.exe
+            release/windows/WorkDaddy-Portable-*.zip
+            release/windows/WorkDaddy-AI-Portable-*.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 2. Linux
+  linux:
+    name: Linux deb (${{ matrix.arch }})
+    needs: governance
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build deb packages (${{ matrix.arch }})
+        env:
+          WORKDADDY_BUILD_VERSION: ${{ needs.governance.outputs.version }}
+          WORKDADDY_BUILD_ARCH: ${{ matrix.arch }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -euo pipefail
+          # build-linux-deb.sh 的 profile 标识是 cn / ai。
+          for profile in cn ai; do
+            WORKDADDY_BUILD_PROFILE="$profile" bash scripts/build-linux-deb.sh
+          done
+
+      - name: Verify deb packages
+        env:
+          VERSION: ${{ needs.governance.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          ls -lh release/linux
+          for f in "release/linux/WorkDaddy_${VERSION}_${ARCH}.deb" "release/linux/WorkDaddy-AI_${VERSION}_${ARCH}.deb"; do
+            [ -s "$f" ] || { echo "::error::缺少产物 $f"; exit 1; }
+            pkg_version="$(dpkg-deb --field "$f" Version)"
+            [ "$pkg_version" = "$VERSION" ] || { echo "::error::$f 版本字段不符: $pkg_version"; exit 1; }
+            pkg_arch="$(dpkg-deb --field "$f" Architecture)"
+            [ "$pkg_arch" = "$ARCH" ] || { echo "::error::$f 架构字段不符: $pkg_arch"; exit 1; }
+          done
+          dpkg-deb --contents "release/linux/WorkDaddy_${VERSION}_${ARCH}.deb" > /tmp/workdaddy-deb-manifest.txt
+          grep -q '/opt/workdaddy/scripts/runtime/node/node$' /tmp/workdaddy-deb-manifest.txt
+
+      - name: Upload Linux artifacts (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: workdaddy-linux-${{ matrix.arch }}
+          path: release/linux/*.deb
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 3. macOS（可选）
+  macos:
+    name: macOS dmg
+    needs: governance
+    if: ${{ github.event.inputs.skip_macos != 'true' && (github.event.inputs.mac_app_shell_url != '' || vars.WORKDADDY_MAC_APP_SHELL_URL != '') }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Prepare WorkDaddy.app shell
+        env:
+          SHELL_URL: ${{ github.event.inputs.mac_app_shell_url || vars.WORKDADDY_MAC_APP_SHELL_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SHELL_URL" ]; then
+            echo "::error::未提供 WorkDaddy.app 壳来源（mac_app_shell_url 或 WORKDADDY_MAC_APP_SHELL_URL）"
+            exit 1
+          fi
+          curl --fail --location --retry 3 --silent --show-error "$SHELL_URL" -o shell.zip
+          rm -rf shell-extract WorkDaddy.app
+          unzip -q shell.zip -d shell-extract
+          APP_PATH="$(find shell-extract -maxdepth 3 -type d -name 'WorkDaddy.app' | head -1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::壳压缩包内找不到 WorkDaddy.app"
+            exit 1
+          fi
+          mv "$APP_PATH" ./WorkDaddy.app
+          chmod 755 ./WorkDaddy.app/Contents/MacOS/launcher
+          echo "==> 壳就绪: $(ls -d ./WorkDaddy.app)"
+
+      - name: Build dmg
+        env:
+          WORKDADDY_BUILD_VERSION: ${{ needs.governance.outputs.version }}
+          WORKDADDY_SKIP_FINDER: '1'
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+        run: |
+          set -euo pipefail
+          for profile in workbuddy-cn workbuddy-ai; do
+            WORKDADDY_BUILD_PROFILE="$profile" bash scripts/build-mac-dmg.sh
+          done
+
+      - name: Verify dmg
+        env:
+          VERSION: ${{ needs.governance.outputs.version }}
+        run: |
+          set -euo pipefail
+          for f in "release/macos/WorkDaddy-${VERSION}.dmg" "release/macos/WorkDaddy-AI-${VERSION}.dmg"; do
+            [ -s "$f" ] || { echo "::error::缺少产物 $f"; exit 1; }
+            hdiutil verify "$f" >/dev/null
+          done
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: workdaddy-macos
+          path: release/macos/*.dmg
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 4. 汇总发布
+  release:
+    name: Publish GitHub Release
+    needs: [governance, windows, linux, macos]
+    if: always() && needs.governance.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and release notes
+        id: notes
+        env:
+          VERSION: ${{ needs.governance.outputs.version }}
+          BASE_VERSION: ${{ needs.governance.outputs.base_version }}
+        run: |
+          set -euo pipefail
+          ls -lh artifacts
+          cd artifacts
+          files="$(find . -maxdepth 1 -type f -printf '%f\n' | sort)"
+          if [ -z "$files" ]; then
+            echo "::error::没有下载到任何发布产物"
+            exit 1
+          fi
+          : > SHA256SUMS.txt
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            sha256sum "$file" >> SHA256SUMS.txt
+          done <<< "$files"
+          cat SHA256SUMS.txt
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "baseOfficialVersion: ${BASE_VERSION}"
+            echo
+            echo "## SHA-256"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "### 构建信息"
+            echo
+            echo "- 版本：${VERSION}"
+            echo "- 提交：${GITHUB_SHA}"
+            echo "- 工作流运行：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > "$NOTES_FILE"
+          echo "file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+          echo "count=$(printf '%s\n' "$files" | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.governance.outputs.version }}
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          TITLE="WorkDaddy ${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，更新资产与说明"
+            gh release upload "$TAG" artifacts/* --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" --draft=false
+          else
+            gh release create "$TAG" artifacts/* --draft --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --draft=false
+          fi
+          echo "Published: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: Summary
+        if: always()
+        env:
+          VERSION: ${{ needs.governance.outputs.version }}
+        run: |
+          {
+            echo "### Manual release build: ${VERSION}"
+            echo
+            echo "| Platform | Result |"
+            echo "|---|---|"
+            echo "| Governance | ${{ needs.governance.result }} |"
+            echo "| Windows | ${{ needs.windows.result }} |"
+            echo "| Linux (amd64) | ${{ needs.linux.result }} |"
+            echo "| macOS | ${{ needs.macos.result }} |"
+            echo "| Release | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ needs.macos.result }}" != "success" ]; then
+            echo "::warning::macOS 产物未纳入本次 Release（未提供壳或跳过），Windows + Linux 已正常发布。"
+          fi
