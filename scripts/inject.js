@@ -1996,7 +1996,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var n;
     if ((n = document.querySelector('.wbs-root'))) n.remove();
     if ((n = document.getElementById('wbs-window-logo'))) n.remove();
-    var st = document.querySelectorAll('.wbs-stash-inline, .wbs-stash-btn, .wbs-explore-inline, .wbs-explore-pop, #wbs-qp-insert-tooltip, .wbs-fork-button');
+    var st = document.querySelectorAll('.wbs-stash-inline, .wbs-stash-btn, .wbs-explore-inline, .wbs-explore-pop, .wbs-composer-tuning, .wbs-tuning-pop, #wbs-qp-insert-tooltip, .wbs-fork-button');
     for (var i = 0; i < st.length; i++) st[i].remove();
     var nav = document.querySelectorAll('.wbs-message-nav-root');
     for (var ni = 0; ni < nav.length; ni++) nav[ni].remove();
@@ -4913,6 +4913,483 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     registerDisposer(qpInsertTooltip.destroy);
     var exploreMenu = mountExplorePopover(exploreBtn, explorePopover, qpInsertTooltip.hide);
     registerDisposer(exploreMenu.destroy);
+
+    // ===== 输入框增强：思考强度选择 / 上下文大小调节 =====
+    // 复用 WorkBuddy 输入框模型选择器背后的 providers.model 回调，保证与原生逻辑一致。
+    var TUNING_EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+    var TUNING_EFFORT_LABELS = { minimal: '低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极致' };
+    var TUNING_CHECK_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6"/></svg>';
+    var TUNING_THOUGHT_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M5.6 5.6l2.1 2.1M18.4 5.6l-2.1 2.1M3 12h3M18 12h3"/><path d="M8.5 18.5h7"/><path d="M9.5 15.2a4.5 4.5 0 1 1 5 0v2.1h-5z"/></svg>';
+    var TUNING_CONTEXT_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>';
+    var TUNING_CARET_SVG = '<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5l3 3 3-3"/></svg>';
+    var composerTuningOpen = null;
+    var composerTuningInlineMounted = false;
+    var composerTuningPending = { thought: false, context: false };
+
+    function composerTuningCreateButton(kind, label, icon) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wbs-composer-tuning wbs-tuning-' + kind;
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.title = label;
+      btn.innerHTML = '<span class="wbs-tuning-ico" aria-hidden="true">' + icon + '</span>' +
+        '<span class="wbs-tuning-label">' + label + '</span>' +
+        '<span class="wbs-tuning-val">--</span>' +
+        '<span class="wbs-tuning-caret" aria-hidden="true">' + TUNING_CARET_SVG + '</span>';
+      btn.addEventListener('mousedown', function (event) { event.preventDefault(); });
+      btn.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleComposerTuningPopover(kind);
+      });
+      btn.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleComposerTuningPopover(kind);
+        }
+      });
+      return btn;
+    }
+
+    function composerTuningCreatePopover(kind) {
+      var pop = document.createElement('div');
+      pop.className = 'wbs-tuning-pop';
+      pop.setAttribute('role', 'menu');
+      pop.setAttribute('aria-label', kind === 'thought' ? '思考强度' : '上下文大小');
+      pop.setAttribute('aria-hidden', 'true');
+      pop.addEventListener('mousedown', function (event) { event.preventDefault(); event.stopPropagation(); });
+      ['click', 'pointerdown', 'pointerup', 'keyup', 'keypress'].forEach(function (name) {
+        pop.addEventListener(name, function (event) { event.stopPropagation(); });
+      });
+      pop.addEventListener('click', function (event) {
+        var opt = event.target && event.target.closest ? event.target.closest('.wbs-tuning-opt') : null;
+        if (!opt || !pop.contains(opt)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        chooseComposerTuning(kind, opt.getAttribute('data-tuning-value'));
+      });
+      return pop;
+    }
+
+    var composerThoughtBtn = composerTuningCreateButton('thought', '思考', TUNING_THOUGHT_SVG);
+    var composerContextBtn = composerTuningCreateButton('context', '上下文', TUNING_CONTEXT_SVG);
+    var composerThoughtPop = composerTuningCreatePopover('thought');
+    var composerContextPop = composerTuningCreatePopover('context');
+    mountPersistentOverlay(composerThoughtPop);
+    mountPersistentOverlay(composerContextPop);
+    registerDisposer(function () {
+      closeComposerTuningPopover();
+      composerThoughtBtn.remove();
+      composerContextBtn.remove();
+      composerThoughtPop.remove();
+      composerContextPop.remove();
+    });
+
+    function findComposerModelProviders() {
+      try {
+        var trigger = document.querySelector('.cr-model-selector__trigger');
+        if (!trigger) return null;
+        var keys = Object.keys(trigger);
+        var fiberKey = '';
+        for (var i = 0; i < keys.length; i++) {
+          if (keys[i].indexOf('__reactFiber$') === 0) { fiberKey = keys[i]; break; }
+        }
+        if (!fiberKey) return null;
+        var fiber = trigger[fiberKey];
+        for (var depth = 0; fiber && depth < 45; depth++, fiber = fiber.return) {
+          var props = fiber.memoizedProps;
+          var providers = props && props.providers;
+          if (providers && providers.model && (providers.model.selectedModel || Array.isArray(providers.model.options))) return providers;
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function composerEffortLabel(value) {
+      var key = String(value == null ? '' : value).toLowerCase();
+      return TUNING_EFFORT_LABELS[key] || String(value == null || value === '' ? '--' : value);
+    }
+
+    function composerFormatContextWindow(value) {
+      var n = Number(value);
+      if (!isFinite(n) || n <= 0) return '--';
+      if (n >= 1e6 && n % 1e6 === 0) return (n / 1e6) + 'M';
+      if (n >= 1e3 && n % 1e3 === 0) return (n / 1e3) + 'K';
+      return String(n);
+    }
+
+    function composerContextTierLabel(index, count) {
+      if (count === 2) return index === 0 ? '标准' : '超长';
+      if (count === 3) return index === 0 ? '标准' : index === 1 ? '适中' : '超长';
+      return '';
+    }
+
+    function readComposerTuningState(providers) {
+      var model = providers && providers.model;
+      var selected = model && model.selectedModel;
+      if (!model || !selected || !selected.id) return { ok: false };
+      var option = null;
+      if (Array.isArray(model.options)) {
+        for (var i = 0; i < model.options.length; i++) {
+          if (model.options[i] && model.options[i].id === selected.id) { option = model.options[i]; break; }
+        }
+      }
+      var isThinking = selected.isThinking !== false;
+      var effort = selected.reasoningEffort || (!isThinking ? '' : (option && (option.reasoningEffort || option.defaultEffort)) || '');
+      var efforts = [];
+      if (option && Array.isArray(option.supportedEfforts)) {
+        for (var k = 0; k < TUNING_EFFORT_ORDER.length; k++) {
+          if (option.supportedEfforts.indexOf(TUNING_EFFORT_ORDER[k]) >= 0) efforts.push(TUNING_EFFORT_ORDER[k]);
+        }
+        for (var e = 0; e < option.supportedEfforts.length; e++) {
+          var extra = option.supportedEfforts[e];
+          if (extra && efforts.indexOf(extra) < 0) efforts.push(extra);
+        }
+      }
+      var supportsReasoning = option ? option.supportsReasoning !== false : selected.supportsReasoning !== false;
+      var canThink = !!(option && !option.disabled && supportsReasoning && efforts.length > 0);
+      var contextWindows = [];
+      if (option && Array.isArray(option.supportedContextWindows)) {
+        var maxInput = typeof option.maxInputTokens === 'number' && option.maxInputTokens > 0 ? option.maxInputTokens : null;
+        var seen = {};
+        for (var c = 0; c < option.supportedContextWindows.length; c++) {
+          var n = option.supportedContextWindows[c];
+          if (!Number.isSafeInteger(n) || n <= 0) continue;
+          if (maxInput !== null && n > maxInput) continue;
+          if (seen[n]) continue;
+          seen[n] = 1;
+          contextWindows.push(n);
+        }
+        contextWindows.sort(function (a, b) { return a - b; });
+      }
+      var context = null;
+      if (option) {
+        if (typeof option.selectedContextWindow === 'number' &&
+            (!contextWindows.length || contextWindows.indexOf(option.selectedContextWindow) >= 0)) {
+          context = option.selectedContextWindow;
+        }
+        if (context === null && typeof option.defaultContextWindow === 'number' &&
+            (!contextWindows.length || contextWindows.indexOf(option.defaultContextWindow) >= 0)) {
+          context = option.defaultContextWindow;
+        }
+      }
+      if (context === null && providers.contextUsage && providers.contextUsage.source &&
+          typeof providers.contextUsage.source.getSnapshot === 'function') {
+        try {
+          var snap = providers.contextUsage.source.getSnapshot();
+          if (snap && typeof snap.maxInputTokens === 'number' && snap.maxInputTokens > 0) context = snap.maxInputTokens;
+        } catch (_) {}
+      }
+      if (context === null && contextWindows.length) context = contextWindows[contextWindows.length - 1];
+      var canContext = !!(option && !option.disabled && contextWindows.length > 1);
+      return {
+        ok: true,
+        id: selected.id,
+        name: selected.name || selected.id,
+        isThinking: isThinking,
+        effort: effort,
+        efforts: efforts,
+        canThink: canThink,
+        contextWindows: contextWindows,
+        context: context,
+        canContext: canContext,
+      };
+    }
+
+    function composerTuningSignature(kind, state) {
+      if (!state || !state.ok) return 'empty';
+      if (kind === 'thought') {
+        return [state.id, state.name, state.canThink, state.isThinking, state.effort, state.efforts.join(',')].join('|');
+      }
+      return [state.id, state.name, state.canContext, state.context, state.contextWindows.join(',')].join('|');
+    }
+
+    function composerTuningAddEmpty(pop, text) {
+      var empty = document.createElement('div');
+      empty.className = 'wbs-tuning-pop-empty';
+      empty.textContent = text;
+      pop.appendChild(empty);
+    }
+
+    function composerTuningAddOption(pop, value, valueText, subText, current) {
+      var opt = document.createElement('button');
+      opt.type = 'button';
+      opt.className = 'wbs-tuning-opt' + (current ? ' is-current' : '');
+      opt.setAttribute('role', 'menuitemradio');
+      opt.setAttribute('aria-checked', current ? 'true' : 'false');
+      opt.setAttribute('data-tuning-value', String(value));
+      var main = document.createElement('span');
+      main.className = 'wbs-tuning-opt-main';
+      var valueEl = document.createElement('span');
+      valueEl.className = 'wbs-tuning-opt-value';
+      valueEl.textContent = valueText;
+      main.appendChild(valueEl);
+      if (subText) {
+        var subEl = document.createElement('span');
+        subEl.className = 'wbs-tuning-opt-sub';
+        subEl.textContent = subText;
+        main.appendChild(subEl);
+      }
+      var check = document.createElement('span');
+      check.className = 'wbs-tuning-opt-check';
+      check.innerHTML = TUNING_CHECK_SVG;
+      opt.appendChild(main);
+      opt.appendChild(check);
+      pop.appendChild(opt);
+    }
+
+    function renderComposerTuningPopover(kind, state) {
+      var pop = kind === 'thought' ? composerThoughtPop : composerContextPop;
+      if (!pop) return;
+      var sig = composerTuningSignature(kind, state);
+      if (pop.getAttribute('data-tuning-sig') === sig) return;
+      pop.setAttribute('data-tuning-sig', sig);
+      pop.textContent = '';
+      var head = document.createElement('div');
+      head.className = 'wbs-tuning-pop-head';
+      var title = document.createElement('span');
+      title.className = 'wbs-tuning-pop-title';
+      title.textContent = kind === 'thought' ? '思考强度' : '上下文大小';
+      head.appendChild(title);
+      if (state && state.ok && state.name) {
+        var modelEl = document.createElement('span');
+        modelEl.className = 'wbs-tuning-pop-model';
+        modelEl.textContent = state.name;
+        modelEl.title = state.name;
+        head.appendChild(modelEl);
+      }
+      pop.appendChild(head);
+      if (!state || !state.ok) { composerTuningAddEmpty(pop, '未找到当前模型配置'); return; }
+      if (kind === 'thought') {
+        if (!state.canThink) { composerTuningAddEmpty(pop, '当前模型不支持调节思考强度'); return; }
+        if (!state.isThinking) {
+          var note = document.createElement('div');
+          note.className = 'wbs-tuning-pop-note';
+          note.textContent = '当前已关闭思考，选择强度后将重新开启';
+          pop.appendChild(note);
+        }
+        for (var i = 0; i < state.efforts.length; i++) {
+          var value = state.efforts[i];
+          var current = state.isThinking && String(state.effort).toLowerCase() === String(value).toLowerCase();
+          composerTuningAddOption(pop, value, composerEffortLabel(value), '', current);
+        }
+        return;
+      }
+      if (!state.contextWindows.length) { composerTuningAddEmpty(pop, '当前模型不支持调节上下文大小'); return; }
+      if (!state.canContext) {
+        var fixedNote = document.createElement('div');
+        fixedNote.className = 'wbs-tuning-pop-note';
+        fixedNote.textContent = '当前模型仅支持固定上下文大小';
+        pop.appendChild(fixedNote);
+      }
+      for (var j = 0; j < state.contextWindows.length; j++) {
+        var size = state.contextWindows[j];
+        var isCurrent = Number(state.context) === Number(size);
+        composerTuningAddOption(pop, size, composerFormatContextWindow(size), composerContextTierLabel(j, state.contextWindows.length), isCurrent);
+      }
+    }
+
+    function setComposerTuningButtonValue(kind, valText, title) {
+      var btn = kind === 'thought' ? composerThoughtBtn : composerContextBtn;
+      if (!btn) return;
+      var valEl = btn.querySelector('.wbs-tuning-val');
+      if (valEl && valEl.textContent !== valText) valEl.textContent = valText;
+      if (title) {
+        if (btn.title !== title) btn.title = title;
+        if (btn.getAttribute('aria-label') !== title) btn.setAttribute('aria-label', title);
+      }
+      if (btn.classList.contains('is-unsupported')) btn.classList.remove('is-unsupported');
+    }
+
+    function scheduleComposerTuningRefresh() {
+      var delays = [180, 520, 1050];
+      for (var i = 0; i < delays.length; i++) {
+        setBuildTimeout(function () { if (alive) refreshComposerTuning(); }, delays[i]);
+      }
+    }
+
+    function applyComposerTuningButton(kind, state) {
+      var btn = kind === 'thought' ? composerThoughtBtn : composerContextBtn;
+      if (!btn) return;
+      var valEl = btn.querySelector('.wbs-tuning-val');
+      var valText = '--';
+      var title = '';
+      var supported = false;
+      if (state && state.ok) {
+        if (kind === 'thought') {
+          supported = !!state.canThink;
+          if (supported) valText = state.isThinking ? composerEffortLabel(state.effort) : '关';
+          if (!supported) title = '当前模型不支持调节思考强度';
+          else if (!state.isThinking) title = '思考已关闭（点击选择强度开启）';
+          else title = '思考强度：' + valText + '（点击切换）';
+        } else {
+          supported = !!state.canContext;
+          valText = state.context !== null && state.context !== undefined ? composerFormatContextWindow(state.context) : '--';
+          if (!supported) title = state.contextWindows.length ? '上下文大小：' + valText + '（当前模型仅支持固定值）' : '当前模型不支持调节上下文大小';
+          else title = '上下文大小：' + valText + '（点击切换）';
+        }
+      } else {
+        title = kind === 'thought' ? '思考强度（未找到当前模型配置）' : '上下文大小（未找到当前模型配置）';
+      }
+      if (valEl && valEl.textContent !== valText) valEl.textContent = valText;
+      if (btn.title !== title) btn.title = title;
+      if (btn.getAttribute('aria-label') !== title) btn.setAttribute('aria-label', title);
+      var unsupported = !supported;
+      if (btn.classList.contains('is-unsupported') !== unsupported) btn.classList.toggle('is-unsupported', unsupported);
+    }
+
+    function composerTuningPositionPopover(btn, pop) {
+      if (!btn || !pop) return;
+      var rect = btn.getBoundingClientRect();
+      if (!btn.isConnected || !rect.width || !rect.height) return;
+      var width = pop.getBoundingClientRect().width || 180;
+      var left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left + rect.width / 2 - width / 2));
+      pop.style.left = Math.round(left) + 'px';
+      pop.style.bottom = Math.round(Math.max(8, window.innerHeight - rect.top + 8)) + 'px';
+    }
+
+    function refreshComposerTuning() {
+      if (!alive) return;
+      var state = readComposerTuningState(findComposerModelProviders());
+      applyComposerTuningButton('thought', state);
+      applyComposerTuningButton('context', state);
+      if (composerTuningOpen) {
+        if (composerTuningOpen === 'thought' && !sessState.composerThought) { closeComposerTuningPopover(); return; }
+        if (composerTuningOpen === 'context' && !sessState.composerContextWindow) { closeComposerTuningPopover(); return; }
+        var btn = composerTuningOpen === 'thought' ? composerThoughtBtn : composerContextBtn;
+        var pop = composerTuningOpen === 'thought' ? composerThoughtPop : composerContextPop;
+        renderComposerTuningPopover(composerTuningOpen, state);
+        composerTuningPositionPopover(btn, pop);
+      }
+    }
+
+    function closeComposerTuningPopover() {
+      if (!composerTuningOpen) return;
+      var kind = composerTuningOpen;
+      composerTuningOpen = null;
+      var btn = kind === 'thought' ? composerThoughtBtn : composerContextBtn;
+      var pop = kind === 'thought' ? composerThoughtPop : composerContextPop;
+      if (pop) { pop.classList.remove('is-open'); pop.setAttribute('aria-hidden', 'true'); }
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    }
+
+    function openComposerTuningPopover(kind) {
+      var btn = kind === 'thought' ? composerThoughtBtn : composerContextBtn;
+      var pop = kind === 'thought' ? composerThoughtPop : composerContextPop;
+      if (!btn || !pop) return;
+      closeComposerTuningPopover();
+      var state = readComposerTuningState(findComposerModelProviders());
+      applyComposerTuningButton('thought', state);
+      applyComposerTuningButton('context', state);
+      renderComposerTuningPopover(kind, state);
+      composerTuningOpen = kind;
+      pop.classList.add('is-open');
+      pop.setAttribute('aria-hidden', 'false');
+      btn.setAttribute('aria-expanded', 'true');
+      composerTuningPositionPopover(btn, pop);
+    }
+
+    function toggleComposerTuningPopover(kind) {
+      if (kind === 'thought' && !sessState.composerThought) return;
+      if (kind === 'context' && !sessState.composerContextWindow) return;
+      if (composerTuningOpen === kind) { closeComposerTuningPopover(); return; }
+      openComposerTuningPopover(kind);
+    }
+
+    function chooseComposerTuning(kind, rawValue) {
+      var providers = findComposerModelProviders();
+      var model = providers && providers.model;
+      var state = readComposerTuningState(providers);
+      if (!state.ok || !model) { toast('未找到当前模型配置', true, root); return; }
+      if (kind === 'thought') {
+        if (!state.canThink) { toast('当前模型不支持调节思考强度', true, root); return; }
+        var effort = String(rawValue || '');
+        if (state.efforts.indexOf(effort) < 0) return;
+        if (state.isThinking && String(state.effort).toLowerCase() === effort.toLowerCase()) { closeComposerTuningPopover(); return; }
+        if (typeof model.onChange !== 'function') { toast('当前 WorkBuddy 版本不支持调节思考强度', true, root); return; }
+        composerTuningPending.thought = true;
+        closeComposerTuningPopover();
+        var optimisticThought = composerEffortLabel(effort);
+        setComposerTuningButtonValue('thought', optimisticThought, '思考强度：' + optimisticThought + '（点击切换）');
+        var result;
+        try {
+          // WorkBuddy 输入框 provider 的 onChange 接受模型选择对象。
+          result = model.onChange({ id: state.id, isThinking: true, reasoningEffort: effort });
+        } catch (err) {
+          composerTuningPending.thought = false;
+          toast('切换思考强度失败: ' + (err && err.message || err), true, root);
+          refreshComposerTuning();
+          return;
+        }
+        scheduleComposerTuningRefresh();
+        Promise.resolve(result).then(function () {
+          if (!alive) return;
+          composerTuningPending.thought = false;
+          refreshComposerTuning();
+          scheduleComposerTuningRefresh();
+        }, function (err) {
+          if (!alive) return;
+          composerTuningPending.thought = false;
+          toast('切换思考强度失败: ' + (err && err.message || err), true, root);
+          refreshComposerTuning();
+        });
+        return;
+      }
+      if (!state.canContext) { toast('当前模型不支持调节上下文大小', true, root); return; }
+      var next = Number(rawValue);
+      if (!isFinite(next) || state.contextWindows.indexOf(next) < 0) return;
+      if (Number(state.context) === next) { closeComposerTuningPopover(); return; }
+      if (typeof model.onContextWindowChange !== 'function') { toast('当前 WorkBuddy 版本不支持调节上下文大小', true, root); return; }
+      composerTuningPending.context = true;
+      closeComposerTuningPopover();
+      var optimisticContext = composerFormatContextWindow(next);
+      setComposerTuningButtonValue('context', optimisticContext, '上下文大小：' + optimisticContext + '（点击切换）');
+      var ctxResult;
+      try {
+        ctxResult = model.onContextWindowChange(state.id, next);
+      } catch (err2) {
+        composerTuningPending.context = false;
+        toast('切换上下文大小失败: ' + (err2 && err2.message || err2), true, root);
+        refreshComposerTuning();
+        return;
+      }
+      scheduleComposerTuningRefresh();
+      Promise.resolve(ctxResult).then(function () {
+        if (!alive) return;
+        composerTuningPending.context = false;
+        refreshComposerTuning();
+        scheduleComposerTuningRefresh();
+      }, function (err3) {
+        if (!alive) return;
+        composerTuningPending.context = false;
+        toast('切换上下文大小失败: ' + (err3 && err3.message || err3), true, root);
+        refreshComposerTuning();
+      });
+    }
+
+    listen(document, 'pointerdown', function (event) {
+      if (!composerTuningOpen) return;
+      var btn = composerTuningOpen === 'thought' ? composerThoughtBtn : composerContextBtn;
+      var pop = composerTuningOpen === 'thought' ? composerThoughtPop : composerContextPop;
+      if ((btn && btn.contains(event.target)) || (pop && pop.contains(event.target))) return;
+      closeComposerTuningPopover();
+    }, true);
+    listen(window, 'resize', function () { closeComposerTuningPopover(); });
+    listen(document, 'scroll', function (event) {
+      if (!composerTuningOpen) return;
+      var pop = composerTuningOpen === 'thought' ? composerThoughtPop : composerContextPop;
+      if (pop && pop.contains(event.target)) return;
+      closeComposerTuningPopover();
+    }, true);
+    listen(document, 'keydown', function (event) {
+      if (event.key !== 'Escape' || !composerTuningOpen) return;
+      var kind = composerTuningOpen;
+      closeComposerTuningPopover();
+      var btn = kind === 'thought' ? composerThoughtBtn : composerContextBtn;
+      if (btn && btn.isConnected && btn.focus) { try { btn.focus(); } catch (_) {} }
+    });
     var exploreSendTxt = explorePopover.querySelector('.wbs-explore-send-txt');
     if (exploreSendTxt) {
       exploreSendTxt.addEventListener('click', function (e) {
@@ -5048,6 +5525,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
      * 暂存提示词/快捷短语由 daemon 持久化；消息索引开关保存在渲染器 localStorage。
      * stash 按钮显隐受「暂存提示词」开关影响；explore 按钮与面板选项受「快捷短语」开关/列表影响。 */
     var MESSAGE_NAV_ENABLED_KEY = 'workdaddy.session.messageNavigationEnabled';
+    // 输入框增强：思考强度选择 / 上下文大小调节（renderer localStorage，默认开启）
+    var COMPOSER_THOUGHT_ENABLED_KEY = 'workdaddy.composer.thoughtEnabled';
+    var COMPOSER_CONTEXT_WINDOW_ENABLED_KEY = 'workdaddy.composer.contextWindowEnabled';
     // 会话用量开关使用 renderer localStorage，默认开启，不依赖 daemon 状态。
     var FORK_ENABLED_KEY = 'workdaddy.session.forkEnabled';
     var FORK_OPEN_KEY = 'workdaddy.session.pendingForkOpen.' + PROFILE_ID;
@@ -5063,11 +5543,25 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function writeForkEnabled(enabled) {
       try { localStorage.setItem(FORK_ENABLED_KEY, enabled ? '1' : '0'); } catch (_) {}
     }
+    function readComposerThoughtEnabled() {
+      try { return localStorage.getItem(COMPOSER_THOUGHT_ENABLED_KEY) !== '0'; } catch (_) { return true; }
+    }
+    function writeComposerThoughtEnabled(enabled) {
+      try { localStorage.setItem(COMPOSER_THOUGHT_ENABLED_KEY, enabled ? '1' : '0'); } catch (_) {}
+    }
+    function readComposerContextWindowEnabled() {
+      try { return localStorage.getItem(COMPOSER_CONTEXT_WINDOW_ENABLED_KEY) !== '0'; } catch (_) { return true; }
+    }
+    function writeComposerContextWindowEnabled(enabled) {
+      try { localStorage.setItem(COMPOSER_CONTEXT_WINDOW_ENABLED_KEY, enabled ? '1' : '0'); } catch (_) {}
+    }
     var sessState = {
       stash: true,
       messageNav: readMessageNavigationEnabled(),
       usageSummary: conversationUsageEnabled,
       fork: readForkEnabled(),
+      composerThought: readComposerThoughtEnabled(),
+      composerContextWindow: readComposerContextWindowEnabled(),
       phrase: true,
       themeTakeover: CAPS.themeTakeover !== false,
       phrases: [],
@@ -5091,12 +5585,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var swU = pane0 && pane0.querySelector('#wbs-sess-usage-summary');
       var swF = pane0 && pane0.querySelector('#wbs-sess-fork');
       var swP = pane0 && pane0.querySelector('#wbs-sess-phrase');
+      var swCT = pane0 && pane0.querySelector('#wbs-composer-thought');
+      var swCW = pane0 && pane0.querySelector('#wbs-composer-context');
       var area = pane0 && pane0.querySelector('#wbs-qp-area');
       if (swS) swS.checked = !!sessState.stash;
       if (swN) swN.checked = !!sessState.messageNav;
       if (swU) swU.checked = !!conversationUsageEnabled;
       if (swF) swF.checked = !!sessState.fork;
       if (swP) swP.checked = !!sessState.phrase;
+      if (swCT) swCT.checked = !!sessState.composerThought;
+      if (swCW) swCW.checked = !!sessState.composerContextWindow;
       var themeSwitch = themePane && themePane.querySelector('#wbs-theme-takeover');
       if (themeSwitch) themeSwitch.checked = sessState.themeTakeover;
       syncThemeTakeoverVisibility(sessState.themeTakeover);
@@ -5546,6 +6044,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (oldBtn && oldBtn !== stashBtn) oldBtn.remove();
       var oldExp = document.querySelector('.wbs-explore-inline');
       if (oldExp && oldExp !== exploreBtn) oldExp.remove();
+      var oldTuningBtns = document.querySelectorAll('.wbs-composer-tuning');
+      for (var oi = 0; oi < oldTuningBtns.length; oi++) {
+        var oldTune = oldTuningBtns[oi];
+        if (oldTune !== composerThoughtBtn && oldTune !== composerContextBtn) oldTune.remove();
+      }
+      var oldTuningPops = document.querySelectorAll('.wbs-tuning-pop');
+      for (var oi2 = 0; oi2 < oldTuningPops.length; oi2++) {
+        var oldTunePop = oldTuningPops[oi2];
+        if (oldTunePop !== composerThoughtPop && oldTunePop !== composerContextPop) oldTunePop.remove();
+      }
       var mic0 = document.querySelector('.voice-mic-wrap');
       if (!mic0) {
         var toolbarMatch = WBS_COMPAT.findComposerToolbar(document);
@@ -5558,10 +6066,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (stashBtn.parentElement !== row0) row0.insertBefore(stashBtn, row0.firstChild);
           // 探索按钮贴暂存按钮右侧
           if (exploreBtn.parentElement !== row0) row0.insertBefore(exploreBtn, stashBtn.nextSibling);
+          if (composerThoughtBtn.parentElement !== row0) row0.insertBefore(composerThoughtBtn, exploreBtn.nextSibling);
+          if (composerContextBtn.parentElement !== row0) row0.insertBefore(composerContextBtn, composerThoughtBtn.nextSibling);
+          composerTuningInlineMounted = true;
           return true;
         }
       }
       // 固定定位只在可见会话锚点存在时启用；页面切换后不能沿用旧工具栏。
+      composerTuningInlineMounted = false;
       if (!positionStash()) return false;
       stashBtn.classList.remove('wbs-stash-inline-inline');
       exploreBtn.classList.remove('wbs-stash-inline-inline');
@@ -5692,6 +6204,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         stashBtn.remove();
         exploreBtn.remove();
         exploreMenu.close();
+        closeComposerTuningPopover();
+        composerThoughtBtn.remove();
+        composerContextBtn.remove();
+        composerThoughtPop.remove();
+        composerContextPop.remove();
         return;
       }
       clearTimeout(stashSyncThrottle);
@@ -5701,7 +6218,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (isWelcomePage() || !insertStash()) {
           stashBtn.style.display = 'none';
           exploreBtn.style.display = 'none';
+          composerThoughtBtn.style.display = 'none';
+          composerContextBtn.style.display = 'none';
           exploreMenu.close();
+          closeComposerTuningPopover();
           exploreBtn.classList.add('wbs-menu-closed');
           return;
         }
@@ -5710,6 +6230,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!sessState.phrase) exploreMenu.close();
         applyThemeButtonColors(); // 与发送按钮共享主题色
         renderExploreOptions(); // 面板选项 = 快捷短语列表（增删改后同步刷新）
+        // 输入框增强按钮：仅在普通增强模式的内联工具栏挂载，且由开关控制显隐
+        var tuningSupported = CAPS.enhance !== false && CAPS.enhance !== 'composer' && composerTuningInlineMounted;
+        var showThought = tuningSupported && sessState.composerThought;
+        var showContext = tuningSupported && sessState.composerContextWindow;
+        composerThoughtBtn.style.display = showThought ? 'inline-flex' : 'none';
+        composerContextBtn.style.display = showContext ? 'inline-flex' : 'none';
+        if ((!showThought && composerTuningOpen === 'thought') || (!showContext && composerTuningOpen === 'context')) {
+          closeComposerTuningPopover();
+        }
+        if (tuningSupported) refreshComposerTuning();
         // 暂存按钮：仍按输入框是否有内容显隐，且「暂存提示词」开关需开着
         if (shouldShowStash() && sessState.stash) {
           stashBtn.style.display = 'flex';
@@ -6622,6 +7152,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
     syncGlassComposerTriggerBackgrounds();
     syncStash(); // 初始检查
+    setBuildInterval(function () {
+      if (CAPS.enhance !== false && CAPS.enhance !== 'composer' && composerTuningInlineMounted && !isWelcomePage()) refreshComposerTuning();
+    }, 900);
     scheduleForkButtons();
     setBuildTimeout(wrapQueueReorder, 800);
 
@@ -12345,6 +12878,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-qp-list" id="wbs-qp-list"><div class="wbs-empty">加载中…</div></div>' +
         '</div>' +
         '</div>' +
+        '<div class="wbs-pcard" id="wbs-composer-card">' +
+        '<div class="wbs-pcard-title">输入框增强<span class="wbs-pcard-sub">快捷控制</span></div>' +
+        '<div class="wbs-nd-row">' +
+        '<span class="wbs-nd-title">思考强度选择</span>' +
+        '<span class="wbs-nd-hint">在输入框快捷切换模型思考强度</span>' +
+        '<label class="wbs-switch" title="在输入框工具栏显示思考强度快捷选择"><input type="checkbox" id="wbs-composer-thought"><span class="wbs-switch-slider"></span></label>' +
+        '</div>' +
+        '<div class="wbs-nd-row">' +
+        '<span class="wbs-nd-title">上下文大小调节</span>' +
+        '<span class="wbs-nd-hint">在输入框快捷切换上下文窗口大小</span>' +
+        '<label class="wbs-switch" title="在输入框工具栏显示上下文大小快捷调节"><input type="checkbox" id="wbs-composer-context"><span class="wbs-switch-slider"></span></label>' +
+        '</div>' +
+        '</div>' +
         '<div class="wbs-pcard" id="wbs-ask-card" style="display:none">' +
         '<div class="wbs-pcard-title">决策弹窗</div>' +
         '<div class="wbs-ask-row">' +
@@ -13355,6 +13901,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         });
       }
     }
+    function wireComposerTuningPane() {
+      var thoughtSw = enhancePane && enhancePane.querySelector('#wbs-composer-thought');
+      var contextSw = enhancePane && enhancePane.querySelector('#wbs-composer-context');
+      if (thoughtSw) {
+        thoughtSw.checked = !!sessState.composerThought;
+        thoughtSw.addEventListener('change', function () {
+          sessState.composerThought = !!this.checked;
+          writeComposerThoughtEnabled(sessState.composerThought);
+          if (!sessState.composerThought && composerTuningOpen === 'thought') closeComposerTuningPopover();
+          syncStash();
+        });
+      }
+      if (contextSw) {
+        contextSw.checked = !!sessState.composerContextWindow;
+        contextSw.addEventListener('change', function () {
+          sessState.composerContextWindow = !!this.checked;
+          writeComposerContextWindowEnabled(sessState.composerContextWindow);
+          if (!sessState.composerContextWindow && composerTuningOpen === 'context') closeComposerTuningPopover();
+          syncStash();
+        });
+      }
+    }
+
     function wireEnhancePane() {
       // 决策弹窗开关
       askSwitch = enhancePane.querySelector('#wbs-ask-switch');
@@ -13381,6 +13950,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       wireNoDisturbPane();
       wireAutoContinuePane();
       wireSessionControls();
+      wireComposerTuningPane();
       // （开发调试入口已抽离至独立脚本 picker-internal.js，连点 logo 右侧按钮呼出）
     }
 
@@ -20085,6 +20655,36 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-composer-native .wbs-stash-ico svg,.wbs-composer-native .wbs-explore-ico svg{width:16px;height:16px}',
     '.wbs-explore-inline.wbs-stash-inline-inline{position:relative;z-index:99999}',
     '.wbs-explore-inline:active{transform:none}',
+    /* 输入框增强：思考强度 / 上下文大小快捷控制 */
+    '.wbs-composer-tuning{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:30px;min-height:30px;padding:0 8px;border:0;border-radius:9px;background:transparent;color:var(--wb-icon-secondary,#5f6368);font:inherit;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;flex-shrink:0;transition:background .15s,color .15s}',
+    '.wbs-composer-tuning:hover,.wbs-composer-tuning[aria-expanded="true"]{background:color-mix(in srgb,var(--wb-bg-hover,#f2f3f5) 82%,transparent);color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-composer-tuning:focus-visible{outline:2px solid var(--wb-accent-blue,var(--wb-button-primary-bg,#1f1f1f));outline-offset:2px}',
+    '.wbs-composer-tuning.is-unsupported{opacity:.55}',
+    '.wbs-composer-tuning .wbs-tuning-ico{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;color:currentColor}',
+    '.wbs-composer-tuning .wbs-tuning-ico svg{display:block;width:14px;height:14px}',
+    '.wbs-composer-tuning .wbs-tuning-label{color:var(--wb-color-text-secondary,#666);font-size:11px}',
+    '.wbs-composer-tuning .wbs-tuning-val{color:var(--wb-color-text-primary,#1f1f1f);font-weight:600;font-variant-numeric:tabular-nums}',
+    '.wbs-composer-tuning .wbs-tuning-caret{display:inline-flex;align-items:center;justify-content:center;opacity:.55;margin-left:1px;transition:transform .15s ease}',
+    '.wbs-composer-tuning .wbs-tuning-caret svg{display:block;width:10px;height:10px}',
+    '.wbs-composer-tuning[aria-expanded="true"] .wbs-tuning-caret{transform:rotate(180deg)}',
+    '.wbs-tuning-pop{position:fixed;left:0;bottom:0;z-index:32;display:block;box-sizing:border-box;min-width:172px;width:max-content;max-width:min(260px,calc(100vw - 16px));padding:6px;border:1px solid var(--wb-border-subtle,#e8e8ec);border-radius:12px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 90%,transparent);backdrop-filter:blur(18px) saturate(1.3);-webkit-backdrop-filter:blur(18px) saturate(1.3);box-shadow:0 12px 32px rgba(0,0,0,.18);color:var(--wb-color-text-primary,#1f1f1f);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;transform:translateY(6px);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .16s ease,transform .16s ease,visibility 0s linear .16s}',
+    '.wbs-tuning-pop.is-open{transform:translateY(0);opacity:1;visibility:visible;pointer-events:auto;transition:opacity .16s ease,transform .16s ease,visibility 0s}',
+    'html[data-wbs-theme-id="nebula"] .wbs-tuning-pop{background:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 92%,transparent);background-color:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 92%,transparent);box-shadow:0 14px 36px rgba(0,0,0,.38)}',
+    'html.cb-dark .wbs-composer-tuning:hover,html.cb-dark .wbs-composer-tuning[aria-expanded="true"],html[data-theme="dark"] .wbs-composer-tuning:hover,html[data-theme="dark"] .wbs-composer-tuning[aria-expanded="true"]{background:rgba(255,255,255,.1)}',
+    '.wbs-tuning-pop-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:5px 8px 6px;border-bottom:1px solid var(--wb-border-subtle,#eee)}',
+    '.wbs-tuning-pop-title{font-size:11px;font-weight:650;color:var(--wb-color-text-secondary,#666);white-space:nowrap}',
+    '.wbs-tuning-pop-model{font-size:10px;color:var(--wb-icon-tertiary,#999);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:135px}',
+    '.wbs-tuning-opt{display:flex;align-items:center;justify-content:space-between;gap:14px;width:100%;min-height:32px;padding:6px 8px;margin-top:2px;border:0;border-radius:8px;background:transparent;color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;line-height:1.3;text-align:left;cursor:pointer;box-sizing:border-box}',
+    '.wbs-tuning-opt:hover,.wbs-tuning-opt:focus-visible{background:color-mix(in srgb,var(--wb-bg-hover,#f3f3f3) 80%,transparent);outline:none}',
+    '.wbs-tuning-opt.is-current{background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 8%,transparent)}',
+    '.wbs-tuning-opt-main{display:flex;align-items:center;gap:7px;min-width:0}',
+    '.wbs-tuning-opt-value{font-weight:600;white-space:nowrap}',
+    '.wbs-tuning-opt-sub{font-size:10px;color:var(--wb-icon-tertiary,#999);font-weight:400;white-space:nowrap}',
+    '.wbs-tuning-opt-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;color:var(--wb-button-primary-bg,#1f1f1f);opacity:0}',
+    '.wbs-tuning-opt.is-current .wbs-tuning-opt-check{opacity:1}',
+    '.wbs-tuning-pop-note{padding:5px 8px 3px;font-size:10px;line-height:1.45;color:var(--wb-icon-tertiary,#999);white-space:normal}',
+    '.wbs-tuning-pop-empty{padding:10px 8px;font-size:11px;line-height:1.5;color:var(--wb-icon-tertiary,#999)}',
+    '@media (max-width:880px){.wbs-composer-tuning .wbs-tuning-label{display:none}}',
     '.wbs-explore-pop{position:fixed;bottom:0;left:0;transform:translateY(6px);width:280px;max-width:84vw;opacity:0;visibility:hidden;transition:opacity .18s ease,transform .18s ease,visibility 0s linear .18s;z-index:22;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}',
     '.wbs-explore-pop::before{content:"";position:absolute;left:-12px;right:-12px;bottom:-14px;height:14px}',
     '.wbs-explore-pop.is-open{opacity:1;visibility:visible;transform:translateY(0);pointer-events:auto}',
